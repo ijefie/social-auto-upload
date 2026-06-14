@@ -294,6 +294,129 @@ class DouYinBaseUploader(BaseVideoUploader):
         await page.wait_for_selector('div[role="listbox"] [role="option"]', timeout=5000)
         await page.locator('div[role="listbox"] [role="option"]').first.click()
 
+    async def set_location_tag(self, page: Page, location: str = ""):
+        if not location:
+            return
+        douyin_logger.info(_msg("📍", f"小人正在设置位置: {location}"))
+
+        # Step 1: 点击"添加标签"打开下拉菜单
+        await page.wait_for_timeout(1000)
+        add_tag = page.get_by_text("添加标签").first
+        await add_tag.click()
+        await page.wait_for_timeout(2000)
+
+        # Step 2: 在 dropdown 中找到并点击"位置"
+        clicked = False
+        for sel in ['[class*="dropdown-option"]', '[class*="select-option"]']:
+            options = page.locator(sel)
+            oc = await options.count()
+            for j in range(oc):
+                try:
+                    t = await options.nth(j).text_content()
+                    if t and t.strip() == "位置" and await options.nth(j).is_visible():
+                        await options.nth(j).click()
+                        clicked = True
+                        douyin_logger.debug(_msg("📍", f"通过{sel}选择'位置'"))
+                        break
+                except Exception:
+                    pass
+            if clicked:
+                break
+
+        if not clicked:
+            loc_exact = page.get_by_text("位置", exact=True)
+            if await loc_exact.count() > 0 and await loc_exact.first.is_visible():
+                await loc_exact.first.click()
+                clicked = True
+                douyin_logger.debug(_msg("📍", "通过exact text选择'位置'"))
+
+        if not clicked:
+            douyin_logger.warning(_msg("📍", "没找到'位置'选项，跳过位置设置"))
+            return
+        await page.wait_for_timeout(3000)
+
+        # Step 3: 点击"输入地理位置"区域激活地址选择器
+        geo_selection = page.locator(".semi-select-selection").filter(has_text="输入地理位置").first
+        if await geo_selection.count() == 0:
+            geo_selection = page.get_by_text("输入地理位置").first
+        await geo_selection.click()
+        await page.wait_for_timeout(2000)
+
+        # Step 4: 切换到"国内"tab
+        china_tab = page.get_by_text("国内").first
+        if await china_tab.count() > 0 and await china_tab.is_visible():
+            await china_tab.click()
+            douyin_logger.debug(_msg("📍", "已切换到'国内'"))
+            await page.wait_for_timeout(3000)
+
+        # 找到地址搜索输入框（父元素有 semi-select-input class）
+        search_input = None
+        all_inputs = page.locator("input")
+        ac = await all_inputs.count()
+        for j in range(ac):
+            try:
+                if not await all_inputs.nth(j).is_visible():
+                    continue
+                parent_cls = await all_inputs.nth(j).evaluate("el => el.parentElement?.className || ''")
+                if "semi-select-input" in parent_cls:
+                    search_input = all_inputs.nth(j)
+                    break
+            except Exception:
+                pass
+        if not search_input:
+            douyin_logger.warning(_msg("📍", "没找到地址搜索输入框"))
+            return
+        await search_input.click()
+        await page.wait_for_timeout(500)
+        await search_input.fill(location)
+        await page.wait_for_timeout(3000)
+
+        # Step 5: 从地址建议列表中选择最佳匹配项
+        popovers_after = page.locator(".semi-popover")
+        pc2 = await popovers_after.count()
+        candidates = []  # (popover_idx, item_idx, text)
+        for i in range(pc2):
+            try:
+                if not await popovers_after.nth(i).is_visible():
+                    continue
+            except Exception:
+                continue
+            items = popovers_after.nth(i).locator("div, span")
+            ic2 = await items.count()
+            for j in range(ic2):
+                try:
+                    t = await items.nth(j).text_content()
+                    if t and len(t.strip()) > 5 and await items.nth(j).is_visible():
+                        if location[:4] in t:
+                            candidates.append((i, j, t.strip()))
+                except Exception:
+                    pass
+
+        if candidates:
+            # 评分：优先选择与目标最匹配的地址
+            def _score(text):
+                s = 0
+                if location in text:
+                    s += 100
+                if "店" in text:
+                    s += 30
+                if "商品" in text:
+                    s += 10
+                s -= len(text) * 0.01
+                return s
+
+            candidates.sort(key=lambda x: _score(x[2]), reverse=True)
+            best_pi, best_ji, best_txt = candidates[0]
+
+            # 在正确的 popover 中点击正确的 item（修复索引bug）
+            target_item = popovers_after.nth(best_pi).locator("div, span").nth(best_ji)
+            await target_item.click()
+            douyin_logger.info(_msg("📍", f"已选择位置: {best_txt[:80]}"))
+            await page.wait_for_timeout(1000)
+            return
+        douyin_logger.warning(_msg("📍", f"未找到匹配'{location}'的地址建议"))
+
+
     async def handle_product_dialog(self, page: Page, product_title: str):
         await page.wait_for_timeout(2000)
         await page.wait_for_selector('input[placeholder="请输入商品短标题"]', timeout=10000)
@@ -410,6 +533,7 @@ class DouYinVideo(DouYinBaseUploader):
         productTitle="",
         thumbnail_portrait_path=None,
         desc: str | None = None,
+        location: str = "",
         publish_strategy: str = DOUYIN_PUBLISH_STRATEGY_IMMEDIATE,
         debug: bool = DEBUG_MODE,
         headless: bool = LOCAL_CHROME_HEADLESS,
@@ -429,6 +553,7 @@ class DouYinVideo(DouYinBaseUploader):
         self.productLink = productLink
         self.productTitle = productTitle
         self.desc = desc or ""
+        self.location = location
 
     async def validate_upload_args(self):
         await self.validate_base_args()
@@ -560,6 +685,9 @@ class DouYinVideo(DouYinBaseUploader):
             douyin_logger.info(_msg("🥳", "商品链接设置完成"))
 
         await self.set_thumbnail(page)
+
+        if self.location:
+            await self.set_location_tag(page, self.location)
 
         await self.set_self_declaration(page)
 
